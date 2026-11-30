@@ -1,0 +1,37 @@
+-- 社团作品展 · 点赞留言建表脚本（CloudBase PG 模式）
+-- 用法：腾讯云开发控制台 → 数据库 → PostgreSQL → SQL 窗口，粘贴下面全部内容执行
+
+-- 1. 点赞表：同一访客对同一作品只保留一条记录
+CREATE TABLE IF NOT EXISTS work_likes (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "workId" TEXT NOT NULL,
+  "studentId" TEXT,
+  "visitorId" TEXT NOT NULL,
+  "createdAt" BIGINT NOT NULL,
+  UNIQUE ("workId", "visitorId")
+);
+
+-- 2. 留言表
+CREATE TABLE IF NOT EXISTS work_comments (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  "workId" TEXT NOT NULL,
+  "studentId" TEXT,
+  "nickname" TEXT,
+  "content" TEXT NOT NULL,
+  "createdAt" BIGINT NOT NULL
+);
+
+-- 3. 把两张表的读写权限授予匿名角色（访客无需登录）
+GRANT SELECT, INSERT, DELETE ON work_likes TO anon;
+GRANT SELECT, INSERT ON work_comments TO anon;
+
+-- 4. 开启行级安全并允许匿名读写
+ALTER TABLE work_likes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE work_comments ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "anon_read_likes"   ON work_likes   FOR SELECT TO anon USING (true);
+CREATE POLICY "anon_add_likes"    ON work_likes   FOR INSERT TO anon WITH CHECK (true);
+CREATE POLICY "anon_del_likes"    ON work_likes   FOR DELETE TO anon USING (true);
+
+CREATE POLICY "anon_read_comments" ON work_comments FOR SELECT TO anon USING (true);
+CREATE POLICY "anon_add_comments"  ON work_comments FOR INSERT TO anon WITH CHECK (true);

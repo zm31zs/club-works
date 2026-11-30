@@ -1,14 +1,14 @@
-/* 互动模块：通过 CloudBase 读写点赞与留言（无数据库服务器，数据存 CloudBase 集合）
- * 未配置 cloudEnv 时全部功能静默降级，不影响前台浏览与后台作品管理。
+/* 互动模块：CloudBase PG 模式（PostgreSQL）读写点赞与留言
+ * 使用 JS SDK v3 的 rdb() 关系型接口；未配置 cloudEnv 时静默降级。
  */
 (function (global) {
   'use strict';
   var C = global.SITE_CONFIG || {};
-  var SDK_URL = 'https://static.cloudbase.net/cloudbase-js-sdk/3.0.0/cloudbase.full.js';
+  var SDK_URL = 'https://static.cloudbase.net/cloudbase-js-sdk/3.11.2/cloudbase.full.js';
   var LIKES = 'work_likes';
   var COMMENTS = 'work_comments';
   var VISITOR_KEY = 'clubworks_visitor';
-  var app = null;
+  var db = null;
   var loading = null;
 
   function configured() { return !!(C.cloudEnv && String(C.cloudEnv).trim()); }
@@ -50,46 +50,39 @@
 
   function getInstance(cb) {
     if (!configured()) { cb(new Error('互动功能尚未配置')); return; }
-    if (app) { cb(null, app); return; }
+    if (db) { cb(null, db); return; }
     loadSdk(function (err) {
       if (err) { cb(err); return; }
       try {
         var opt = { env: String(C.cloudEnv).trim(), region: C.cloudRegion || 'ap-shanghai' };
         if (C.cloudKey && String(C.cloudKey).trim()) opt.accessKey = String(C.cloudKey).trim();
-        app = global.cloudbase.init(opt);
-        // 未使用 Publishable Key 时，尝试匿名登录（需在控制台开启匿名登录）
-        if (!opt.accessKey) {
-          var auth = app.auth;
-          if (auth && typeof auth.signInAnonymously === 'function') {
-            auth.signInAnonymously().then(function () { cb(null, app); })
-              .catch(function (e) { cb(e); });
-            return;
-          }
-        }
-        cb(null, app);
+        var app = global.cloudbase.init(opt);
+        db = app.rdb();
+        cb(null, db);
       } catch (e) { cb(e); }
     });
   }
 
-  function db(cb) {
-    getInstance(function (err, a) {
-      if (err) { cb(err); return; }
-      try { cb(null, a.database()); } catch (e) { cb(e); }
-    });
+  function errMsg(r, fallback) {
+    if (r && r.error) return new Error(r.error.message || fallback);
+    return null;
   }
 
-  // 取全部点赞与留言记录（作品展规模小，一次取回后在前端聚合，减少请求）
+  // 一次性取回全部点赞与留言（规模小，前端聚合，减少请求）
   function loadAll(cb) {
-    db(function (err, d) {
+    getInstance(function (err, d) {
       if (err) { cb(err); return; }
       var likes = [], comments = [];
-      function done() { cb(null, { likes: likes, comments: comments }); }
-      d.collection(LIKES).limit(1000).get()
-        .then(function (r) { likes = (r && r.data) || []; })
-        .catch(function () {})
-        .then(function () { return d.collection(COMMENTS).orderBy('createdAt', 'desc').limit(1000).get(); })
-        .then(function (r) { comments = (r && r.data) || []; done(); })
-        .catch(function (e) { cb(e); });
+      d.from(LIKES).select('*').then(function (r) {
+        var e = errMsg(r, '读取点赞失败'); if (e) throw e;
+        likes = r.data || [];
+        return d.from(COMMENTS).select('*');
+      }).then(function (r) {
+        var e = errMsg(r, '读取留言失败'); if (e) throw e;
+        comments = r.data || [];
+        comments.sort(function (a, b) { return (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0); });
+        cb(null, { likes: likes, comments: comments });
+      }).catch(function (e) { cb(e); });
     });
   }
 
@@ -115,33 +108,40 @@
 
   // 点赞 / 取消点赞（同一访客对同一作品仅一条记录）
   function toggleLike(workId, studentId, cb) {
-    db(function (err, d) {
+    getInstance(function (err, d) {
       if (err) { cb(err); return; }
       var me = visitorId();
-      d.collection(LIKES).where({ workId: workId, visitorId: me }).limit(1).get()
-        .then(function (r) {
-          var rows = (r && r.data) || [];
-          if (rows.length) {
-            return d.collection(LIKES).doc(rows[0]._id).remove().then(function () { return false; });
-          }
-          return d.collection(LIKES).add({
-            workId: workId, studentId: studentId || '', visitorId: me, createdAt: Date.now()
-          }).then(function () { return true; });
-        })
-        .then(function (liked) { cb(null, liked); })
-        .catch(function (e) { cb(e); });
+      d.from(LIKES).select('id').eq('workId', workId).eq('visitorId', me).then(function (r) {
+        var e = errMsg(r, '查询点赞失败'); if (e) throw e;
+        var rows = r.data || [];
+        if (rows.length) {
+          return d.from(LIKES).delete().eq('id', rows[0].id).then(function (r2) {
+            var e2 = errMsg(r2, '取消点赞失败'); if (e2) throw e2;
+            return false;
+          });
+        }
+        return d.from(LIKES).insert({
+          workId: workId, studentId: studentId || '', visitorId: me, createdAt: Date.now()
+        }).then(function (r2) {
+          var e2 = errMsg(r2, '点赞失败'); if (e2) throw e2;
+          return true;
+        });
+      }).then(function (liked) { cb(null, liked); }).catch(function (e) { cb(e); });
     });
   }
 
   function addComment(workId, studentId, nickname, content, cb) {
-    db(function (err, d) {
+    getInstance(function (err, d) {
       if (err) { cb(err); return; }
-      d.collection(COMMENTS).add({
+      d.from(COMMENTS).insert({
         workId: workId, studentId: studentId || '',
         nickname: String(nickname || '同学').slice(0, 20),
         content: String(content || '').slice(0, 300),
         createdAt: Date.now()
-      }).then(function () { cb(null); }).catch(function (e) { cb(e); });
+      }).then(function (r) {
+        var e = errMsg(r, '留言失败'); if (e) throw e;
+        cb(null);
+      }).catch(function (e) { cb(e); });
     });
   }
 
